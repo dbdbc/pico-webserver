@@ -46,6 +46,11 @@ struct SharedState {
     button: AtomicBool,
 }
 
+struct ClientState {
+    led: bool,
+    button: bool,
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     info!("Hello World!");
@@ -90,7 +95,7 @@ async fn main(spawner: Spawner) {
     let stack = &*make_static!(Stack::new(
         net_device,
         config,
-        make_static!(StackResources::<4>::new()),
+        make_static!(StackResources::<5>::new()),
         seed
     ));
 
@@ -117,8 +122,8 @@ async fn main(spawner: Spawner) {
 
     // And now we can use it!
     // supports 3 connections at the same time
-    for id in 0..3 {
-        unwrap!(spawner.spawn(webserver(stack, id)));
+    for id in 0..4 {
+        unwrap!(spawner.spawn(webserver(stack, shared_state, id)));
     }
 
     let button = Input::new(p.PIN_28, Pull::Up);
@@ -140,34 +145,35 @@ async fn handle_state(
     }
 }
 
-// TODO proper termination handshake
-// TODO timeout on read.await causes causes error
-// TODO no timeout deadlock
-// TODO no other infinite loops
+// TODO wtf does the program stop when formatting errors
 
-#[embassy_executor::task(pool_size = 3)]
-async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, id: u8) -> ! {
+#[embassy_executor::task(pool_size = 4)]
+async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'static SharedState, id: u8) -> ! {
     let mut rx_buffer = [0; 4096];
     let mut tx_buffer = [0; 4096];
 
     let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-    socket.set_timeout(Some(Duration::from_secs(10)));
+    socket.set_timeout(Some(Duration::from_secs(60)));
 
     loop {
         info!("id {} Listening for TCP at port 1234 ...", id);
-        if let Err(e) = socket.accept(1234).await {
-            warn!("accept error: {:?}", e);
+        if let Err(_err) = socket.accept(1234).await {
+            socket.abort();
+            warn!("id {} accept failed", id);
+            // warn!("     {:?}", err);  TODO
             continue;
         }
 
-        if let Err(err) = handle_client(&mut socket, id).await {
-            warn!("connection failed: {:?}", err);
+        if let Err(_err) = handle_client(&mut socket, state, id).await {
+            socket.abort();
+            warn!("id {} connection failed", id);
+            // warn!("     {:?}", err);  TODO
             continue;
         }
     }
 }
 
-async fn handle_client(socket: &mut TcpSocket<'_>, id: u8) -> Result<(), WebServerError> {
+async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, id: u8) -> Result<(), WebServerError> {
     info!(
         "id {} client connected at {}, local {}",
         id,
@@ -187,38 +193,93 @@ async fn handle_client(socket: &mut TcpSocket<'_>, id: u8) -> Result<(), WebServ
 
         // complete the opening handshake with the client
         framer.accept(socket, &websocket_context).await?;
-        info!("id {} websocket connection opened, waiting for messages...", id);
+        info!("id {} websocket connection accepted", id);
 
-        // read websocket frames
+        // default in webpage
+        let mut client_state = ClientState {
+            led: false,
+            button: false,
+        };
+
+        // websocket communication
         loop {
-            let msg_result = framer.read(socket, &mut frame_buf, id).await;
-            match msg_result {
-                Ok(msg_result) => match msg_result {
-                    ReadResult::Text(text) => {
-                        info!("id {} received websocket text: {}", id, text);
-                        framer
-                            .write(socket, WebSocketSendMessageType::Text, true, text.as_bytes())
-                            .await?
-                    }
-                    ReadResult::Binary(_) => {
-                        info!("id {} received websocket binary", id);
+            // info!("id {} begin websocket loop ...", id);
+
+            // read
+            if socket.can_recv() {
+                info!("id {} trying to read", id);
+                let msg_result = framer.read(socket, &mut frame_buf, id).await;
+                match msg_result {
+                    Ok(msg_result) => match msg_result {
+                        ReadResult::Text(text) => {
+                            info!("id {} received websocket text: {}", id, text);
+                            if text == "led_on" {
+                                state.led.store(true, Ordering::Relaxed);
+                            } else if text == "led_off" {
+                                state.led.store(false, Ordering::Relaxed);
+                            }
+
+                            // echo for convenience
+                            framer
+                                .write(socket, WebSocketSendMessageType::Text, true, text.as_bytes())
+                                .await?
+                        }
+
+                        ReadResult::Binary(_) => {
+                            info!("id {} received websocket binary", id);
+                            break; // TODO
+                        }
+                        ReadResult::Closed => {
+                            info!("id {} received websocket close", id);
+                            break;
+                        }
+                        ReadResult::Pong(_) => {
+                            info!("id {} received websocket pong", id);
+                            break; // TODO don't
+                        }
+                    },
+                    Err(_err) => {
+                        // TODO I would like to print the error here, but for some reason this completely stops the program
+                        warn!("id {} encountered websocket framer error, possibly due to timeout", id);
                         break;
                     }
-                    ReadResult::Closed => {
-                        info!("id {} received websocket close", id);
-                        break;
-                    }
-                    ReadResult::Pong(_) => {
-                        info!("id {} received websocket pong", id);
-                        break;
-                    }
-                },
-                Err(_err) => {
-                    // TODO I would like to print the error here, but for some reason this completely stops the program
-                    warn!("id {} encountered websocket framer error, possibly due to timeout", id);
-                    break;
                 }
             }
+
+            // get internal data
+            let server_state = ClientState {
+                led: state.led.load(Ordering::Relaxed),
+                button: state.button.load(Ordering::Relaxed),
+            };
+            // info!(
+            //     "id {} led c {} s {}, button c {} s {}",
+            //     id, client_state.led, server_state.led, client_state.button, server_state.button
+            // );
+
+            // write update data to client
+            if server_state.led && !client_state.led {
+                framer
+                    .write(socket, WebSocketSendMessageType::Text, true, b"led_on")
+                    .await?;
+            } else if !server_state.led && client_state.led {
+                framer
+                    .write(socket, WebSocketSendMessageType::Text, true, b"led_off")
+                    .await?;
+            }
+
+            if server_state.button && !client_state.button {
+                framer
+                    .write(socket, WebSocketSendMessageType::Text, true, b"button_on")
+                    .await?;
+            } else if !server_state.button && client_state.button {
+                framer
+                    .write(socket, WebSocketSendMessageType::Text, true, b"button_off")
+                    .await?;
+            }
+
+            // end of loop, update stuff for next cycle and allow other tasks to run
+            client_state = server_state;
+            Timer::after(Duration::from_millis(10)).await;
         }
         info!("id {} websocket connection closed, socket state {}", id, socket.state());
     } else {
@@ -235,6 +296,7 @@ async fn handle_client(socket: &mut TcpSocket<'_>, id: u8) -> Result<(), WebServ
         Timer::after(Duration::from_millis(100)).await;
     }
 
+    // return only when socket is in state Closed
     Ok(())
 }
 
@@ -383,7 +445,7 @@ async fn return_404_not_found(
     Ok(())
 }
 
-const HTML: &[u8] = include_bytes!("../assets/webpage_chat.html");
+const HTML: &[u8] = include_bytes!("../assets/webpage.html");
 const HTML404: &[u8] = include_bytes!("../assets/404.html");
 const HEADER_OK: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: %\r\nConnection: close\r\n\r\n";
