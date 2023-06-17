@@ -1,0 +1,6 @@
+[submodule "extern/embedded-websocket"]
+	path = extern/embedded-websocket
+	url = https://github.com/ninjasource/embedded-websocket.git
+[submodule "extern/embassy"]
+	path = extern/embassy
+	url = https://github.com/embassy-rs/embassy.git
