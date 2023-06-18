@@ -219,10 +219,13 @@ async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, 
                                 state.led.store(false, Ordering::Relaxed);
                             }
 
-                            // echo for convenience
+                            // echo
+                            framer
+                                .write(socket, WebSocketSendMessageType::Text, false, b"Echo: ")
+                                .await?;
                             framer
                                 .write(socket, WebSocketSendMessageType::Text, true, text.as_bytes())
-                                .await?
+                                .await?;
                         }
 
                         ReadResult::Binary(_) => {

@@ -4,10 +4,10 @@
 <head>
     <meta content='text/html;charset=utf-8' http-equiv='Content-Type' />
     <meta content='utf-8' http-equiv='encoding' />
-    <meta name='viewport' content='width=device-width, initial-scale=0.5, maximum-scale=0.5, user-scalable=0' />
+    <meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0' />
     <meta name='apple-mobile-web-app-capable' content='yes' />
     <meta name='apple-mobile-web-app-status-bar-style' content='black' />
-    <title>Web Socket Demo</title>
+    <title>RP Pico W - LED</title>
     <style>
         .button {
             border: none;
@@ -60,8 +60,42 @@
             text-decoration: none;
         }
 
-        .container {
+        .centered {
             text-align: center;
+        }
+
+        .scrollable {
+            overflow: auto;
+            flex-grow: 1;
+            min-height: 0;
+            margin-top: 10px;
+            margin-bottom: 10px;
+        }
+
+        .form_container {
+            display: flex;
+            flex-direction: row;
+        }
+
+        .container {
+            position: absolute;
+            display: flex;
+            flex-direction: column;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            right: 0;
+        }
+
+        .section {
+            margin: 10px;
+            flex-grow: 1;
+
+            display: flex;
+            flex-direction: column;
+
+            /* for Firefox */
+            min-height: 0;
         }
 
         * {
@@ -75,31 +109,33 @@
         }
 
         form {
+            display: flex;
+            flex-direction: row;
             background: #000;
             padding: 3px;
-            position: fixed;
             bottom: 0;
             width: 100%;
         }
 
         form input {
+            flex-grow: 1;
             border: 0;
             padding: 10px;
-            width: 90%;
             margin-right: .5%;
         }
 
         form button {
-            width: 9%;
             background: rgb(130, 200, 255);
             border: none;
+            width: 10%;
+            min-width: 50px;
             padding: 10px;
         }
 
         #messages {
             list-style-type: none;
-            margin: 0;
-            padding: 0;
+            flex-grow: 1;
+            min-height: 0;
         }
 
         #messages li {
@@ -114,33 +150,57 @@
 
 <body>
     <div class="container">
-        <h1>Raspberry Pico W - LED controller</h1>
-        <p>The LED is currently <strong id="led_state">off!</strong></p>
-        <p>The button is currently <strong id="button_state">pressed!</strong></p>
-        <button id="button_on" class="button button1">On</button>
-        <button id="button_off" class="button button2">Off</button>
+        <div class="section">
+            <div class="centered">
+                <h1>Raspberry Pico W - LED controller</h1>
+                <p>The LED is currently <strong id="led_state">off!</strong></p>
+                <p>The button is currently <strong id="button_state">pressed!</strong></p>
+                <button id="button_on" class="button button1">On</button>
+                <button id="button_off" class="button button2">Off</button>
+            </div>
+            <div id="scrollable" class="scrollable">
+                <ul id='messages'></ul>
+            </div>
+            <form action=''>
+                <input id='txtBox' autocomplete='off' /><button>Send</button>
+            </form>
+        </div>
     </div>
-    <ul id='messages'></ul>
-    <form action=''>
-        <input id='txtBox' autocomplete='off' /><button>Send</button>
-    </form>
     <script type='text/javascript' src='http://code.jquery.com/jquery-1.11.1.js'></script>
     <script type='text/javascript'>
-        $('#messages').append($('<li>').text("host ip: " + window.location.host));
+
+
+
+
         var CONNECTION;
+
+
+        function log_message(text) {
+            $('#messages').append($('<li>').text(text));
+            $("#scrollable").scrollTop($("#scrollable")[0].scrollHeight);
+        }
+        log_message("[host ip: " + window.location.host + "]");
+
+        function send_to_server(text) {
+            log_message("[Send] " + text);
+            CONNECTION.send(text);
+        }
+
         window.onload = function () {
+
+
             // open the connection to the Web Socket server
             CONNECTION = new WebSocket('ws://' + window.location.host + '/chat');
             // CONNECTION = new WebSocket('ws://' + location.host + ':1337/chat');
 
             // When the connection is open
             CONNECTION.onopen = function () {
-                $('#messages').append($('<li>').text('[Connection opened]'));
+                log_message('[Connection opened]');
             };
 
             // when the connection is closed by the server
             CONNECTION.onclose = function () {
-                $('#messages').append($('<li>').text('[Connection closed]'));
+                log_message('[Connection closed]');
             };
 
             // Log errors
@@ -150,7 +210,7 @@
 
             // Log messages from the server
             CONNECTION.onmessage = function (e) {
-                $('#messages').append($('<li>').text("[Received] " + e.data));
+                log_message("[Received] " + e.data);
                 if (e.data === "led_on") {
                     $('#led_state').text("on!");
                 } else if (e.data === "led_off") {
@@ -166,11 +226,6 @@
         $(window).on('beforeunload', function () {
             CONNECTION.close();
         });
-
-        function send_to_server(text) {
-            $('#messages').append($('<li>').text("[Send] " + text));
-            CONNECTION.send(text);
-        }
 
         // when we press the Send button, send the text to the server
         $('form').submit(function () {
