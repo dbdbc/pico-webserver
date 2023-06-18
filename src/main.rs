@@ -7,8 +7,6 @@
 mod async_framer;
 pub mod webserver_error;
 
-use core::option::Option;
-use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cyw43_pio::PioSpi;
@@ -145,236 +143,6 @@ async fn handle_state(
     }
 }
 
-// TODO wtf does the program stop when formatting errors
-
-#[embassy_executor::task(pool_size = 4)]
-async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'static SharedState, id: u8) -> ! {
-    let mut rx_buffer = [0; 4096];
-    let mut tx_buffer = [0; 4096];
-
-    let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-    socket.set_timeout(Some(Duration::from_secs(60)));
-
-    loop {
-        info!("id {} Listening for TCP at port 1234 ...", id);
-        if let Err(_err) = socket.accept(1234).await {
-            socket.abort();
-            warn!("id {} accept failed", id);
-            // warn!("     {:?}", err);  TODO
-            continue;
-        }
-
-        if let Err(_err) = handle_client(&mut socket, state, id).await {
-            socket.abort();
-            warn!("id {} connection failed", id);
-            // warn!("     {:?}", err);  TODO
-            continue;
-        }
-    }
-}
-
-async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, id: u8) -> Result<(), WebServerError> {
-    info!(
-        "id {} client connected at {}, local {}",
-        id,
-        socket.remote_endpoint(),
-        socket.local_endpoint(),
-    );
-    let mut read_buf = [0; 4000];
-    let mut read_cursor = 0;
-
-    if let Some(websocket_context) = read_header(socket, &mut read_buf, &mut read_cursor, id).await? {
-        info!("id {} received websocket upgrade message \\o/", id);
-        // this is a websocket upgrade HTTP request
-        let mut write_buf = [0; 4000];
-        let mut frame_buf = [0; 4000];
-        let mut websocket = WebSocketServer::new_server();
-        let mut framer = AsyncFramer::new(&mut read_buf, &mut read_cursor, &mut write_buf, &mut websocket);
-
-        // complete the opening handshake with the client
-        framer.accept(socket, &websocket_context).await?;
-        info!("id {} websocket connection accepted", id);
-
-        // default in webpage
-        let mut client_state = ClientState {
-            led: false,
-            button: false,
-        };
-
-        // websocket communication
-        loop {
-            // info!("id {} begin websocket loop ...", id);
-
-            // read
-            if socket.can_recv() {
-                info!("id {} trying to read", id);
-                let msg_result = framer.read(socket, &mut frame_buf, id).await;
-                match msg_result {
-                    Ok(msg_result) => match msg_result {
-                        ReadResult::Text(text) => {
-                            info!("id {} received websocket text: {}", id, text);
-                            if text == "led_on" {
-                                state.led.store(true, Ordering::Relaxed);
-                            } else if text == "led_off" {
-                                state.led.store(false, Ordering::Relaxed);
-                            }
-
-                            // echo
-                            framer
-                                .write(socket, WebSocketSendMessageType::Text, false, b"Echo: ")
-                                .await?;
-                            framer
-                                .write(socket, WebSocketSendMessageType::Text, true, text.as_bytes())
-                                .await?;
-                        }
-
-                        ReadResult::Binary(_) => {
-                            info!("id {} received websocket binary", id);
-                            break; // TODO
-                        }
-                        ReadResult::Closed => {
-                            info!("id {} received websocket close", id);
-                            break;
-                        }
-                        ReadResult::Pong(_) => {
-                            info!("id {} received websocket pong", id);
-                            break; // TODO don't
-                        }
-                    },
-                    Err(_err) => {
-                        // TODO I would like to print the error here, but for some reason this completely stops the program
-                        warn!("id {} encountered websocket framer error, possibly due to timeout", id);
-                        break;
-                    }
-                }
-            }
-
-            // get internal data
-            let server_state = ClientState {
-                led: state.led.load(Ordering::Relaxed),
-                button: state.button.load(Ordering::Relaxed),
-            };
-            // info!(
-            //     "id {} led c {} s {}, button c {} s {}",
-            //     id, client_state.led, server_state.led, client_state.button, server_state.button
-            // );
-
-            // write update data to client
-            if server_state.led && !client_state.led {
-                framer
-                    .write(socket, WebSocketSendMessageType::Text, true, b"led_on")
-                    .await?;
-            } else if !server_state.led && client_state.led {
-                framer
-                    .write(socket, WebSocketSendMessageType::Text, true, b"led_off")
-                    .await?;
-            }
-
-            if server_state.button && !client_state.button {
-                framer
-                    .write(socket, WebSocketSendMessageType::Text, true, b"button_on")
-                    .await?;
-            } else if !server_state.button && client_state.button {
-                framer
-                    .write(socket, WebSocketSendMessageType::Text, true, b"button_off")
-                    .await?;
-            }
-
-            // end of loop, update stuff for next cycle and allow other tasks to run
-            client_state = server_state;
-            Timer::after(Duration::from_millis(10)).await;
-        }
-        info!("id {} websocket connection closed, socket state {}", id, socket.state());
-    } else {
-        info!("id {} read message done, socket state {}", id, socket.state());
-    }
-
-    loop {
-        info!("id {} idle, socket state {}", id, socket.state());
-        match socket.state() {
-            State::CloseWait => socket.close(),
-            State::Closed => break,
-            _ => (),
-        }
-        Timer::after(Duration::from_millis(100)).await;
-    }
-
-    // return only when socket is in state Closed
-    Ok(())
-}
-
-async fn _close_graceful(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
-    // socket.close();
-    socket.flush().await?;
-
-    let mut counter: u16 = 0;
-    loop {
-        Timer::after(Duration::from_secs(1)).await;
-        counter += 1;
-        if socket.state() == State::Closed {
-            return Ok(());
-            // the socket is now save to reuse or drop without sending a RST
-        }
-        if counter > 20 {
-            warn!("socket should be closed after 10 seconds, is now at {}", counter);
-        }
-    }
-}
-
-async fn read_header(
-    socket: &mut TcpSocket<'_>,
-    read_buf: &mut [u8],
-    read_cursor: &mut usize,
-    id: u8,
-) -> Result<Option<WebSocketContext>, WebServerError> {
-    info!("id {} entering read header loop, socket state {}", id, socket.state());
-    loop {
-        let mut headers = [httparse::EMPTY_HEADER; 32]; // it seems like 16 headers are not enough...
-        let mut request = httparse::Request::new(&mut headers);
-
-        let received_size = socket.read(&mut read_buf[*read_cursor..]).await?;
-
-        if let Ok(_req) = from_utf8(&read_buf[*read_cursor..*read_cursor + received_size]) {
-            info!(
-                "id {} received message from client, socket state {}, len {}, cursor at {}",
-                id,
-                socket.state(),
-                received_size,
-                read_cursor,
-                // req
-            );
-        }
-
-        // hack
-        if received_size == 0 {
-            warn!("id {} investigate this {}", id, socket.state());
-            return Ok(None);
-        }
-
-        match request.parse(&read_buf[..*read_cursor + received_size])? {
-            httparse::Status::Complete(len) => {
-                // if we read exactly the right amount of bytes for the HTTP header then read_cursor would be 0
-                *read_cursor += received_size - len;
-                let headers = request.headers.iter().map(|f| (f.name, f.value));
-                match embedded_websocket::read_http_header(headers)? {
-                    Some(websocket_context) => match request.path {
-                        Some("/chat") => {
-                            return Ok(Some(websocket_context));
-                        }
-                        _ => return_404_not_found(socket, request.path, id).await?,
-                    },
-                    None => {
-                        handle_non_websocket_http_request(socket, request.path, id).await?;
-                    }
-                }
-                return Ok(None);
-            }
-            // keep reading while the HTTP header is incomplete
-            httparse::Status::Partial => *read_cursor += received_size,
-        }
-    }
-}
-
 // arguments are:
 // socket to write to
 // raw byte array to format
@@ -402,49 +170,254 @@ macro_rules! format_write {
     };
 }
 
-async fn handle_non_websocket_http_request(
-    socket: &mut TcpSocket<'_>,
-    path: Option<&str>,
-    id: u8,
-) -> Result<(), WebServerError> {
-    info!(
-        "id {} Received non websocket file request: {:?}, socket state {}",
-        id,
-        path,
-        socket.state()
-    );
+#[embassy_executor::task(pool_size = 4)]
+async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'static SharedState, id: u8) -> ! {
+    let mut rx_buffer = [0; 4096];
+    let mut tx_buffer = [0; 4096];
 
-    match path {
-        Some("/") => {
-            format_write!(
-                socket,
-                HEADER_OK.as_bytes(),
-                b'%',
-                String::<5>::from(HTML.len() as u32).as_bytes()
-            );
-            socket.write_all(&HTML).await?;
-        }
-        unknown_path => {
-            return_404_not_found(socket, unknown_path, id).await?;
-        }
-    };
+    let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
+    socket.set_timeout(Some(Duration::from_secs(10)));
+    // TODO keep alive
 
+    loop {
+        // force socket to reset before beginning next loop
+        if socket.state() != State::Closed {
+            warn!("id {} forcibly closing socket from state {}", id, socket.state());
+            socket.abort();
+        }
+
+        info!("id {} Listening for TCP at port 1234 ...", id);
+        if let Err(err) = socket.accept(1234).await {
+            warn!("id {} accept failed: {}", id, err);
+            socket.abort();
+            continue;
+        }
+
+        if let Err(err) = handle_client(&mut socket, state, id).await {
+            warn!("id {} connection failed: {}", id, err);
+            socket.abort();
+            continue;
+        }
+    }
+}
+
+async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, id: u8) -> Result<(), WebServerError> {
+    read_header(state, socket, id).await?;
+
+    // return only when socket is in state Closed
+    wait_for_close(socket, id, 100).await;
     Ok(())
 }
 
-async fn return_404_not_found(
+async fn wait_for_close(socket: &mut TcpSocket<'_>, id: u8, interval: u64) {
+    // if you want to limit the time waiting for the client to sent a close, set a socket timeout
+    loop {
+        info!("id {} waiting for close, socket state {}", id, socket.state());
+        match socket.state() {
+            State::CloseWait => socket.close(),
+            State::Closed => return,
+            _ => (),
+        }
+        Timer::after(Duration::from_millis(interval as u64)).await;
+    }
+}
+
+// implement smoltcp::Socket again
+// TODO add to embassy_net::tcp::TcpSocket?
+fn is_active(socket: &TcpSocket<'_>) -> bool {
+    match socket.state() {
+        State::Closed => false,
+        State::TimeWait => false,
+        State::Listen => false,
+        _ => true,
+    }
+}
+
+async fn read_header<'l>(
+    state: &'static SharedState,
     socket: &mut TcpSocket<'_>,
-    unknown_path: Option<&str>,
     id: u8,
 ) -> Result<(), WebServerError> {
-    info!("id {} received unknown path: {:?}", id, unknown_path);
-    format_write!(
-        socket,
-        HEADER_404.as_bytes(),
-        b'%',
-        String::<5>::from(HTML404.len() as u32).as_bytes()
+    info!(
+        "id {} client connected at {}, local {}",
+        id,
+        socket.remote_endpoint(),
+        socket.local_endpoint(),
     );
-    socket.write_all(&HTML404).await?;
+    let mut read_cursor = 0;
+    let mut read_buf = [0; 4000];
+    while is_active(socket) {
+        if socket.can_recv() {
+            let mut headers = [httparse::EMPTY_HEADER; 32]; // it seems like 16 headers are not enough...
+            let mut request = httparse::Request::new(&mut headers);
+
+            let received_size = socket.read(&mut read_buf[read_cursor..]).await?;
+            info!(
+                "id {} received {} bytes, socket state {}",
+                id,
+                received_size,
+                socket.state()
+            );
+
+            match request.parse(&read_buf[..read_cursor + received_size])? {
+                httparse::Status::Complete(len) => {
+                    info!("id {} initial request completed, socket state {}", id, socket.state());
+                    // if we read exactly the right amount of bytes for the HTTP header then read_cursor would be 0
+                    read_cursor += received_size - len;
+
+                    //
+                    let headers = request.headers.iter().map(|f| (f.name, f.value));
+                    let context = embedded_websocket::read_http_header(headers)?;
+                    info!(
+                        "id {} request is websocket: {}, path {}",
+                        id,
+                        context.is_some(),
+                        request.path
+                    );
+
+                    match (context, request.path) {
+                        (Some(websocket_context), Some("/chat")) => {
+                            handle_websocket(state, socket, &mut read_buf, read_cursor, websocket_context, id).await?;
+                        }
+                        (None, Some("/")) => {
+                            format_write!(
+                                socket,
+                                HEADER_OK.as_bytes(),
+                                b'%',
+                                String::<5>::from(HTML.len() as u32).as_bytes()
+                            );
+                            socket.write_all(&HTML).await?;
+                        }
+                        (_, unknown_path) => {
+                            warn!("id {} received unknown path: {:?}", id, unknown_path);
+                            format_write!(
+                                socket,
+                                HEADER_404.as_bytes(),
+                                b'%',
+                                String::<5>::from(HTML404.len() as u32).as_bytes()
+                            );
+                            socket.write_all(&HTML404).await?;
+                        }
+                    }
+                }
+                // keep reading while the HTTP header is incomplete
+                httparse::Status::Partial => read_cursor += received_size,
+            }
+        }
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    warn!(
+        "id {} socket reset before we received valid http request, read {} bytes",
+        id, read_cursor
+    );
+    Err(WebServerError::TcpError(embassy_net::tcp::Error::ConnectionReset))
+}
+
+async fn handle_websocket(
+    state: &'static SharedState,
+    socket: &mut TcpSocket<'_>,
+    read_buf: &mut [u8],
+    mut read_cursor: usize,
+    websocket_context: WebSocketContext,
+    id: u8,
+) -> Result<(), WebServerError> {
+    // this is a websocket upgrade HTTP request
+    let mut write_buf = [0; 4000];
+    let mut frame_buf = [0; 4000];
+    let mut websocket = WebSocketServer::new_server();
+    let mut framer = AsyncFramer::new(read_buf, &mut read_cursor, &mut write_buf, &mut websocket);
+
+    info!("id {} starting websocket", id);
+    // complete the opening handshake with the client
+    framer.accept(socket, &websocket_context).await?;
+    info!("id {} websocket connection accepted", id);
+
+    // initialize with the same default values as in webpage
+    let mut client_state = ClientState {
+        led: false,
+        button: false,
+    };
+
+    // websocket communication loop
+    // in case a reset closes the connection without a proper handshake, we have to exit the loop
+    // this can e.g. be caused by a timeout
+    while is_active(socket) {
+        // read
+        if socket.can_recv() {
+            let msg_result = framer.read(socket, &mut frame_buf, id).await;
+            match msg_result {
+                Ok(msg_result) => match msg_result {
+                    ReadResult::Text(text) => {
+                        info!("id {} received websocket text: {}", id, text);
+                        if text == "led_on" {
+                            state.led.store(true, Ordering::Relaxed);
+                        } else if text == "led_off" {
+                            state.led.store(false, Ordering::Relaxed);
+                        }
+
+                        // echo
+                        framer
+                            .write(socket, WebSocketSendMessageType::Text, false, b"Echo: ")
+                            .await?;
+                        framer
+                            .write(socket, WebSocketSendMessageType::Text, true, text.as_bytes())
+                            .await?;
+                    }
+
+                    ReadResult::Binary(_) => {
+                        info!("id {} received websocket binary", id);
+                        break; // TODO
+                    }
+                    ReadResult::Closed => {
+                        info!("id {} received websocket close", id);
+                        break;
+                    }
+                    ReadResult::Pong(_) => {
+                        info!("id {} received websocket pong", id);
+                        break; // TODO don't
+                    }
+                },
+                Err(err) => {
+                    warn!("id {} error reading websocket message {}", id, err);
+                    break;
+                }
+            }
+        }
+
+        // get internal data
+        let server_state = ClientState {
+            led: state.led.load(Ordering::Relaxed),
+            button: state.button.load(Ordering::Relaxed),
+        };
+
+        // write update data to client
+        if server_state.led && !client_state.led {
+            framer
+                .write(socket, WebSocketSendMessageType::Text, true, b"led_on")
+                .await?;
+        } else if !server_state.led && client_state.led {
+            framer
+                .write(socket, WebSocketSendMessageType::Text, true, b"led_off")
+                .await?;
+        }
+
+        if server_state.button && !client_state.button {
+            framer
+                .write(socket, WebSocketSendMessageType::Text, true, b"button_on")
+                .await?;
+        } else if !server_state.button && client_state.button {
+            framer
+                .write(socket, WebSocketSendMessageType::Text, true, b"button_off")
+                .await?;
+        }
+
+        // end of loop, update stuff for next cycle and allow other tasks to run
+        client_state = server_state;
+        Timer::after(Duration::from_millis(1000)).await;
+
+        // TODO some messages can get dropped, to test set large timer value
+    }
+    info!("id {} websocket connection closed, socket state {}", id, socket.state());
     Ok(())
 }
 

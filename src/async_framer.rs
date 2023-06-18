@@ -11,7 +11,7 @@ use embedded_websocket::{
 };
 use rand_core::RngCore;
 
-use crate::webserver_error::FramerError;
+use crate::webserver_error::WebServerError;
 
 pub enum ReadResult<'a> {
     Binary(&'a [u8]),
@@ -41,15 +41,15 @@ where
         &mut self,
         socket: &mut TcpSocket<'_>,
         websocket_options: &WebSocketOptions<'_>,
-    ) -> Result<Option<WebSocketSubProtocol>, FramerError> {
+    ) -> Result<Option<WebSocketSubProtocol>, WebServerError> {
         let (len, web_socket_key) = self
             .websocket
             .client_connect(websocket_options, self.write_buf)
-            .map_err(FramerError::WebSocket)?;
+            .map_err(WebServerError::WebSocket)?;
         socket
             .write_all(&self.write_buf[..len])
             .await
-            .map_err(FramerError::TcpError)?;
+            .map_err(WebServerError::TcpError)?;
         *self.read_cursor = 0;
 
         loop {
@@ -57,7 +57,7 @@ where
             let received_size = socket
                 .read(&mut self.read_buf[*self.read_cursor..])
                 .await
-                .map_err(FramerError::TcpError)?;
+                .map_err(WebServerError::TcpError)?;
 
             match self
                 .websocket
@@ -75,7 +75,7 @@ where
                 }
                 Err(e) => {
                     *self.read_cursor += received_size;
-                    return Err(FramerError::WebSocket(e));
+                    return Err(WebServerError::WebSocket(e));
                 }
             }
         }
@@ -90,16 +90,16 @@ where
         &mut self,
         socket: &mut TcpSocket<'_>,
         websocket_context: &WebSocketContext,
-    ) -> Result<(), FramerError> {
+    ) -> Result<(), WebServerError> {
         let len = self
             .websocket
             .server_accept(&websocket_context.sec_websocket_key, None, self.write_buf)
-            .map_err(FramerError::WebSocket)?;
+            .map_err(WebServerError::WebSocket)?;
 
         socket
             .write_all(&self.write_buf[..len])
             .await
-            .map_err(FramerError::TcpError)?;
+            .map_err(WebServerError::TcpError)?;
         Ok(())
     }
 }
@@ -137,15 +137,15 @@ where
         socket: &mut TcpSocket<'_>,
         close_status: WebSocketCloseStatusCode,
         status_description: Option<&str>,
-    ) -> Result<(), FramerError> {
+    ) -> Result<(), WebServerError> {
         let len = self
             .websocket
             .close(close_status, status_description, self.write_buf)
-            .map_err(FramerError::WebSocket)?;
+            .map_err(WebServerError::WebSocket)?;
         socket
             .write_all(&self.write_buf[..len])
             .await
-            .map_err(FramerError::TcpError)?;
+            .map_err(WebServerError::TcpError)?;
         Ok(())
     }
 
@@ -155,15 +155,15 @@ where
         message_type: WebSocketSendMessageType,
         end_of_message: bool,
         frame_buf: &[u8],
-    ) -> Result<(), FramerError> {
+    ) -> Result<(), WebServerError> {
         let len = self
             .websocket
             .write(message_type, end_of_message, frame_buf, self.write_buf)
-            .map_err(FramerError::WebSocket)?;
+            .map_err(WebServerError::WebSocket)?;
         socket
             .write_all(&self.write_buf[..len])
             .await
-            .map_err(FramerError::TcpError)?;
+            .map_err(WebServerError::TcpError)?;
         Ok(())
     }
 
@@ -175,7 +175,7 @@ where
         socket: &mut TcpSocket<'_>,
         frame_buf: &'b mut [u8],
         _id: u8,
-    ) -> Result<ReadResult<'b>, FramerError> {
+    ) -> Result<ReadResult<'b>, WebServerError> {
         loop {
             // info!("id {} framer read, loop started", id);
             if *self.read_cursor == 0 || *self.read_cursor == self.read_len {
@@ -187,7 +187,7 @@ where
                     Ok(n) => n,
                     Err(err) => {
                         // warn!("id {} read error: {:?}, often caused by timeout", id, err);
-                        return Err(FramerError::TcpError(err));
+                        return Err(WebServerError::TcpError(err));
                     }
                 };
 
@@ -202,7 +202,7 @@ where
                 }
 
                 if self.frame_cursor == frame_buf.len() {
-                    return Err(FramerError::FrameTooLarge(frame_buf.len()));
+                    return Err(WebServerError::FrameTooLarge(frame_buf.len()));
                 }
 
                 let ws_result = self
@@ -211,7 +211,7 @@ where
                         &self.read_buf[*self.read_cursor..self.read_len],
                         &mut frame_buf[self.frame_cursor..],
                     )
-                    .map_err(FramerError::WebSocket)?;
+                    .map_err(WebServerError::WebSocket)?;
 
                 *self.read_cursor += ws_result.len_from;
 
@@ -229,7 +229,7 @@ where
                         if ws_result.end_of_message {
                             let frame = &frame_buf[..self.frame_cursor];
                             self.frame_cursor = 0;
-                            let text = core::str::from_utf8(frame).map_err(FramerError::Utf8)?;
+                            let text = core::str::from_utf8(frame).map_err(WebServerError::Utf8)?;
                             return Ok(ReadResult::Text(text));
                         }
                     }
@@ -263,17 +263,17 @@ where
         frame_buf: &'_ mut [u8],
         len_to: usize,
         send_message_type: WebSocketSendMessageType,
-    ) -> Result<(), FramerError> {
+    ) -> Result<(), WebServerError> {
         let payload_len = min(self.write_buf.len(), len_to);
         let from = &frame_buf[self.frame_cursor..self.frame_cursor + payload_len];
         let len = self
             .websocket
             .write(send_message_type, true, from, self.write_buf)
-            .map_err(FramerError::WebSocket)?;
+            .map_err(WebServerError::WebSocket)?;
         socket
             .write_all(&self.write_buf[..len])
             .await
-            .map_err(FramerError::TcpError)?;
+            .map_err(WebServerError::TcpError)?;
         Ok(())
     }
 }

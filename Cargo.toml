@@ -105,5 +105,5 @@ embedded-websocket = { version = "0.9.2", path = "extern/embedded-websocket/", d
 httparse = { version = "1.8.0", default-features = false }
 rand_core = { version = "0.6.4", default-features = false }
 
-[profile.release]
+[profile.release] # TODO is necessary
 debug = true

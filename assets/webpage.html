@@ -190,6 +190,7 @@
 
 
             // open the connection to the Web Socket server
+            log_message('[Trying to open connection]');
             CONNECTION = new WebSocket('ws://' + window.location.host + '/chat');
             // CONNECTION = new WebSocket('ws://' + location.host + ':1337/chat');
 
