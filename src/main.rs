@@ -7,6 +7,7 @@
 mod async_framer;
 pub mod webserver_error;
 
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cyw43_pio::PioSpi;
@@ -201,8 +202,12 @@ async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'st
     }
 }
 
+struct S {
+    _a: u8,
+}
+
 async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, id: u8) -> Result<(), WebServerError> {
-    read_header(state, socket, id).await?;
+    read_header(state, socket, id, visitor).await?;
 
     // return only when socket is in state Closed
     wait_for_close(socket, id, 100).await;
@@ -223,7 +228,7 @@ async fn wait_for_close(socket: &mut TcpSocket<'_>, id: u8, interval: u64) {
 }
 
 // implement smoltcp::Socket again
-// TODO add to embassy_net::tcp::TcpSocket?
+// TODO add to embassy_net::tc(p::TcpSocket?
 fn is_active(socket: &TcpSocket<'_>) -> bool {
     match socket.state() {
         State::Closed => false,
@@ -233,19 +238,65 @@ fn is_active(socket: &TcpSocket<'_>) -> bool {
     }
 }
 
-async fn read_header<'l>(
+async fn visitor(_state: &'static SharedState, _id: &S) -> Result<(), WebServerError> {
+    // let headers = request.headers.iter().map(|f| (f.name, f.value));
+    // let context = embedded_websocket::read_http_header(headers)?;
+    // info!(
+    //     "id {} request is websocket: {}, path {}",
+    //     id,
+    //     context.is_some(),
+    //     request.path
+    // );
+
+    // match (context, request.path) {
+    //     (Some(websocket_context), Some("/chat")) => {
+    //         handle_websocket(state, socket, read_buf, read_cursor, websocket_context, id).await?;
+    //     }
+    //     (None, Some("/")) => {
+    //         format_write!(
+    //             socket,
+    //             HEADER_OK.as_bytes(),
+    //             b'%',
+    //             String::<5>::from(HTML.len() as u32).as_bytes()
+    //         );
+    //         socket.write_all(&HTML).await?;
+    //     }
+    //     (_, unknown_path) => {
+    //         warn!("id {} received unknown path: {:?}", id, unknown_path);
+    //         format_write!(
+    //             socket,
+    //             HEADER_404.as_bytes(),
+    //             b'%',
+    //             String::<5>::from(HTML404.len() as u32).as_bytes()
+    //         );
+    //         socket.write_all(&HTML404).await?;
+    //     }
+    // }
+    Ok(())
+}
+
+// inserting f as function here might not be necessary now, but might be useful
+// in the future when converting this functionality into a library
+// besides, it is a nice challenge to get more familiar with rust
+async fn read_header<Fut>(
     state: &'static SharedState,
     socket: &mut TcpSocket<'_>,
     id: u8,
-) -> Result<(), WebServerError> {
+    _f: impl FnOnce(&'static SharedState, &S) -> Fut,
+) -> Result<(), WebServerError>
+where
+    Fut: Future<Output = Result<(), WebServerError>>,
+{
     info!(
         "id {} client connected at {}, local {}",
         id,
         socket.remote_endpoint(),
         socket.local_endpoint(),
     );
+
     let mut read_cursor = 0;
     let mut read_buf = [0; 4000];
+
     while is_active(socket) {
         if socket.can_recv() {
             let mut headers = [httparse::EMPTY_HEADER; 32]; // it seems like 16 headers are not enough...
@@ -265,7 +316,6 @@ async fn read_header<'l>(
                     // if we read exactly the right amount of bytes for the HTTP header then read_cursor would be 0
                     read_cursor += received_size - len;
 
-                    //
                     let headers = request.headers.iter().map(|f| (f.name, f.value));
                     let context = embedded_websocket::read_http_header(headers)?;
                     info!(
