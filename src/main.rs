@@ -122,7 +122,7 @@ async fn main(spawner: Spawner) {
 
     let button = Input::new(p.PIN_28, Pull::Up);
 
-    handle_state(button, control, &shared_state).await;
+    handle_state(button, control, shared_state).await;
 }
 
 async fn handle_state(
@@ -239,21 +239,21 @@ fn analyse_request(request: httparse::Request<'_, '_>, id: u8) -> Result<HttpReq
         }
     );
 
-    match (context, request.path) {
+    Ok(match (context, request.path) {
         (Some(websocket_context), Some("/chat")) => {
-            return Ok(HttpRequest::WebSocket(websocket_context));
+            HttpRequest::WebSocket(websocket_context)
         }
         (None, Some("/")) => {
-            return Ok(HttpRequest::Root);
+            HttpRequest::Root
         }
         (None, Some("/favicon.ico")) => {
-            return Ok(HttpRequest::FavIcon);
+            HttpRequest::FavIcon
         }
         (_, unknown_path) => {
             warn!("id {} client requested unknown path: {:?}", id, unknown_path);
-            return Ok(HttpRequest::Invalid);
+            HttpRequest::Invalid
         }
-    }
+    })
 }
 
 enum HttpRequest {
@@ -375,7 +375,7 @@ async fn send_page(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
         b'%',
         String::<5>::from(HTML.len() as u32).as_bytes()
     );
-    socket.write_all(&HTML).await?;
+    socket.write_all(HTML).await?;
     Ok(())
 }
 
@@ -386,7 +386,7 @@ async fn send_404(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
         b'%',
         String::<5>::from(HTML404.len() as u32).as_bytes()
     );
-    socket.write_all(&HTML404).await?;
+    socket.write_all(HTML404).await?;
     Ok(())
 }
 
@@ -397,7 +397,7 @@ async fn send_favicon(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> 
         b'%',
         String::<5>::from(FAVICON.len() as u32).as_bytes()
     );
-    socket.write_all(&FAVICON).await?;
+    socket.write_all(FAVICON).await?;
     Ok(())
 }
 

@@ -19,12 +19,7 @@ pub use crate::webserver_error::WebServerError;
 // implement smoltcp::Socket again
 // TODO contribute to embassy_net::tcp::TcpSocket?
 pub fn is_active(socket: &TcpSocket<'_>) -> bool {
-    match socket.state() {
-        State::Closed => false,
-        State::TimeWait => false,
-        State::Listen => false,
-        _ => true,
-    }
+    !matches!(socket.state(), State::Closed | State::TimeWait | State::Listen)
 }
 
 // wait for the client to close the socket, checking every interval milliseconds

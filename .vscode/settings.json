@@ -1,0 +1,13 @@
+{
+  "editor.formatOnSave": true,
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.noDefaultFeatures": true,
+  "rust-analyzer.cargo.noDefaultFeatures": true,
+  "rust-analyzer.cargo.target": "thumbv6m-none-eabi",
+  // "rust-analyzer.cargo.features": [
+  //   "nightly"
+  // ],
+  "rust-analyzer.linkedProjects": [
+    "Cargo.toml"
+  ],
+}
