@@ -362,7 +362,7 @@ async fn handle_websocket(
 
         // end of loop, update stuff for next cycle and allow other tasks to run
         client_state = server_state;
-        Timer::after(Duration::from_millis(1000)).await;
+        Timer::after(Duration::from_millis(10)).await;
     }
     info!("id {} websocket connection closed, socket state {}", id, socket.state());
     Ok(())
