@@ -167,6 +167,20 @@ where
         Ok(())
     }
 
+    pub fn info(&self, id: u8) {
+        defmt::info!(
+            "id {} framer info fc {} rc {} rl {} ",
+            id,
+            self.frame_cursor,
+            self.read_cursor,
+            self.read_len
+        );
+    }
+
+    pub fn ready_to_read(&self, socket: &mut TcpSocket<'_>) -> bool {
+        socket.can_recv() || *self.read_cursor < self.read_len
+    }
+
     // frame_buf should be large enough to hold an entire websocket text frame
     // this function will block until it has recieved a full websocket frame.
     // It will wait until the last fragmented frame has arrived.

@@ -4,9 +4,6 @@
 #![feature(async_fn_in_trait)]
 #![allow(incomplete_features)]
 
-mod async_framer;
-pub mod webserver_error;
-
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cyw43_pio::PioSpi;
@@ -21,11 +18,10 @@ use embassy_time::{Duration, Timer};
 use embedded_io::asynch::Write;
 use embedded_websocket::{WebSocketContext, WebSocketSendMessageType, WebSocketServer};
 use heapless::String;
+use pico_webserver::async_framer::{AsyncFramer, ReadResult};
+use pico_webserver::{is_active, read_header, wait_for_close, WebServerError};
 use static_cell::make_static;
 use {defmt_rtt as _, panic_probe as _};
-
-use crate::async_framer::{AsyncFramer, ReadResult};
-use crate::webserver_error::WebServerError;
 
 #[embassy_executor::task]
 async fn wifi_task(
@@ -177,7 +173,7 @@ async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'st
 
     let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
     socket.set_timeout(Some(Duration::from_secs(10)));
-    // TODO keep alive
+    socket.set_keep_alive(Some(Duration::from_secs(9)));
 
     loop {
         // force socket to reset before beginning next loop
@@ -218,10 +214,15 @@ async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, 
         HttpRequest::Invalid => {
             send_404(socket).await?;
         }
+        HttpRequest::FavIcon => {
+            send_favicon(socket).await?;
+        }
     }
 
     // return only when socket is in state Closed
-    wait_for_close(socket, id, 100).await;
+    // note that the socket will only get closed if the client requests it this way
+    //
+    wait_for_close(socket, id, 100, 5000).await;
     Ok(())
 }
 
@@ -229,10 +230,13 @@ fn analyse_request(request: httparse::Request<'_, '_>, id: u8) -> Result<HttpReq
     let headers = request.headers.iter().map(|f| (f.name, f.value));
     let context = embedded_websocket::read_http_header(headers)?;
     info!(
-        "id {} request is websocket: {}, path {}",
+        "id {} analyse http request: websocket {}, path {}",
         id,
         context.is_some(),
-        request.path
+        match request.path {
+            Some(path) => path,
+            None => " is None (not specified?)",
+        }
     );
 
     match (context, request.path) {
@@ -242,34 +246,13 @@ fn analyse_request(request: httparse::Request<'_, '_>, id: u8) -> Result<HttpReq
         (None, Some("/")) => {
             return Ok(HttpRequest::Root);
         }
+        (None, Some("/favicon.ico")) => {
+            return Ok(HttpRequest::FavIcon);
+        }
         (_, unknown_path) => {
-            warn!("id {} received unknown path: {:?}", id, unknown_path);
+            warn!("id {} client requested unknown path: {:?}", id, unknown_path);
             return Ok(HttpRequest::Invalid);
         }
-    }
-}
-
-async fn wait_for_close(socket: &mut TcpSocket<'_>, id: u8, interval: u64) {
-    // if you want to limit the time waiting for the client to sent a close, set a socket timeout
-    loop {
-        info!("id {} waiting for close, socket state {}", id, socket.state());
-        match socket.state() {
-            State::CloseWait => socket.close(),
-            State::Closed => return,
-            _ => (),
-        }
-        Timer::after(Duration::from_millis(interval as u64)).await;
-    }
-}
-
-// implement smoltcp::Socket again
-// TODO add to embassy_net::tc(p::TcpSocket?
-fn is_active(socket: &TcpSocket<'_>) -> bool {
-    match socket.state() {
-        State::Closed => false,
-        State::TimeWait => false,
-        State::Listen => false,
-        _ => true,
     }
 }
 
@@ -277,106 +260,7 @@ enum HttpRequest {
     WebSocket(WebSocketContext),
     Root,
     Invalid,
-}
-
-async fn read_header<Res>(
-    socket: &mut TcpSocket<'_>,
-    read_buf: &mut [u8],
-    id: u8,
-    on_complete: impl FnOnce(httparse::Request<'_, '_>) -> Result<Res, WebServerError>,
-) -> Result<(Res, usize), WebServerError> {
-    info!(
-        "id {} client connected at {}, local {}",
-        id,
-        socket.remote_endpoint(),
-        socket.local_endpoint(),
-    );
-
-    let mut read_cursor = 0;
-    // let mut read_buf = [0; 4000];
-
-    while is_active(socket) {
-        if socket.can_recv() {
-            let mut headers = [httparse::EMPTY_HEADER; 32]; // it seems like 16 headers are not enough...
-            let mut request = httparse::Request::new(&mut headers);
-
-            let received_size = 0;
-            // let received_size = socket.read(&mut read_buf[read_cursor..]).await?;
-            info!(
-                "id {} received {} bytes, socket state {}",
-                id,
-                received_size,
-                socket.state()
-            );
-
-            match request.parse(&read_buf[..read_cursor + received_size])? {
-                httparse::Status::Complete(len) => {
-                    // if we read exactly the right amount of bytes for the HTTP header then read_cursor would be 0
-                    read_cursor += received_size - len;
-
-                    info!(
-                        "id {} initial request completed, socket state {}, read cursor is at {}",
-                        id,
-                        socket.state(),
-                        read_cursor
-                    );
-
-                    // let headers = request.headers.iter().map(|f| (f.name, f.value));
-                    // let context = embedded_websocket::read_http_header(headers)?;
-                    // info!(
-                    //     "id {} request is websocket: {}, path {}",
-                    //     id,
-                    //     context.is_some(),
-                    //     request.path
-                    // );
-
-                    // match (context, request.path) {
-                    //     (Some(websocket_context), Some("/chat")) => {
-                    //         return Ok((HttpRequest::WebSocket(websocket_context), read_cursor));
-                    //     }
-                    //     (None, Some("/")) => {
-                    //         return Ok((HttpRequest::Root, read_cursor));
-                    //     }
-                    //     (_, unknown_path) => {
-                    //         warn!("id {} received unknown path: {:?}", id, unknown_path);
-                    //         return Ok((HttpRequest::Invalid, read_cursor));
-                    //     }
-                    // }
-                    return Ok((on_complete(request)?, read_cursor));
-                }
-                // keep reading while the HTTP header is incomplete
-                httparse::Status::Partial => read_cursor += received_size,
-            }
-        }
-        Timer::after(Duration::from_millis(10)).await;
-    }
-    warn!(
-        "id {} socket reset before we received valid http request, read {} bytes",
-        id, read_cursor
-    );
-    Err(WebServerError::TcpError(embassy_net::tcp::Error::ConnectionReset))
-}
-
-async fn send_page(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
-    format_write!(
-        socket,
-        HEADER_OK.as_bytes(),
-        b'%',
-        String::<5>::from(HTML.len() as u32).as_bytes()
-    );
-    socket.write_all(&HTML).await?;
-    Ok(())
-}
-
-async fn send_404(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
-    format_write!(
-        socket,
-        HEADER_404.as_bytes(),
-        b'%',
-        String::<5>::from(HTML404.len() as u32).as_bytes()
-    );
-    socket.write_all(&HTML404).await?;
-    Ok(())
+    FavIcon,
 }
 
 async fn handle_websocket(
@@ -387,14 +271,13 @@ async fn handle_websocket(
     websocket_context: WebSocketContext,
     id: u8,
 ) -> Result<(), WebServerError> {
-    // this is a websocket upgrade HTTP request
     let mut write_buf = [0; 4000];
     let mut frame_buf = [0; 4000];
     let mut websocket = WebSocketServer::new_server();
     let mut framer = AsyncFramer::new(read_buf, &mut read_cursor, &mut write_buf, &mut websocket);
 
-    info!("id {} starting websocket", id);
     // complete the opening handshake with the client
+    info!("id {} starting websocket", id);
     framer.accept(socket, &websocket_context).await?;
     info!("id {} websocket connection accepted", id);
 
@@ -408,8 +291,8 @@ async fn handle_websocket(
     // in case a reset closes the connection without a proper handshake, we have to exit the loop
     // this can e.g. be caused by a timeout
     while is_active(socket) {
-        // read
-        if socket.can_recv() {
+        // read only one dataframe at a time, to prevent blocking for too long
+        if framer.ready_to_read(socket) {
             let msg_result = framer.read(socket, &mut frame_buf, id).await;
             match msg_result {
                 Ok(msg_result) => match msg_result {
@@ -480,15 +363,49 @@ async fn handle_websocket(
         // end of loop, update stuff for next cycle and allow other tasks to run
         client_state = server_state;
         Timer::after(Duration::from_millis(1000)).await;
-
-        // TODO some messages can get dropped, to test set large timer value
     }
     info!("id {} websocket connection closed, socket state {}", id, socket.state());
     Ok(())
 }
 
+async fn send_page(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
+    format_write!(
+        socket,
+        HEADER_OK.as_bytes(),
+        b'%',
+        String::<5>::from(HTML.len() as u32).as_bytes()
+    );
+    socket.write_all(&HTML).await?;
+    Ok(())
+}
+
+async fn send_404(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
+    format_write!(
+        socket,
+        HEADER_404.as_bytes(),
+        b'%',
+        String::<5>::from(HTML404.len() as u32).as_bytes()
+    );
+    socket.write_all(&HTML404).await?;
+    Ok(())
+}
+
+async fn send_favicon(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
+    format_write!(
+        socket,
+        HEADER_FAVICON.as_bytes(),
+        b'%',
+        String::<5>::from(FAVICON.len() as u32).as_bytes()
+    );
+    socket.write_all(&FAVICON).await?;
+    Ok(())
+}
+
 const HTML: &[u8] = include_bytes!("../assets/webpage.html");
 const HTML404: &[u8] = include_bytes!("../assets/404.html");
+const FAVICON: &[u8] = include_bytes!("../assets/favicon.ico");
 const HEADER_OK: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: %\r\nConnection: close\r\n\r\n";
 const HEADER_404: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: %\r\nConnection: close\r\n\r\n";
+const HEADER_FAVICON: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nContent-Length: %\r\nConnection: close\r\n\r\n";

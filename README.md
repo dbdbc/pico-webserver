@@ -1,3 +1,3 @@
 # Description
 
-Here I plan to communicate with a browser, and send and receive state information in a fast way
+Raspberry Pico W hosting a simple webpage to controll the onboard LED, and to communicate board state (LED on, button pressed).
