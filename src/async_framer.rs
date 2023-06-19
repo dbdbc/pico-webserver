@@ -182,6 +182,7 @@ where
                 self.read_len = match socket.read(self.read_buf).await {
                     Ok(0) => {
                         // info!("id {} read EOF", id);
+                        // TODO is this the right thing to do?
                         return Ok(ReadResult::Closed);
                     }
                     Ok(n) => n,

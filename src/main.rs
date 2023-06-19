@@ -7,7 +7,6 @@
 mod async_framer;
 pub mod webserver_error;
 
-use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cyw43_pio::PioSpi;
@@ -202,16 +201,52 @@ async fn webserver(stack: &'static Stack<cyw43::NetDriver<'static>>, state: &'st
     }
 }
 
-struct S {
-    _a: u8,
-}
-
 async fn handle_client(socket: &mut TcpSocket<'_>, state: &'static SharedState, id: u8) -> Result<(), WebServerError> {
-    read_header(state, socket, id, visitor).await?;
+    let mut read_buf = [0; 4000];
+    let (request, read_cursor) = read_header(socket, &mut read_buf, id, |request: httparse::Request<'_, '_>| {
+        analyse_request(request, id)
+    })
+    .await?;
+
+    match request {
+        HttpRequest::WebSocket(websocket_context) => {
+            handle_websocket(state, socket, &mut read_buf, read_cursor, websocket_context, id).await?;
+        }
+        HttpRequest::Root => {
+            send_page(socket).await?;
+        }
+        HttpRequest::Invalid => {
+            send_404(socket).await?;
+        }
+    }
 
     // return only when socket is in state Closed
     wait_for_close(socket, id, 100).await;
     Ok(())
+}
+
+fn analyse_request(request: httparse::Request<'_, '_>, id: u8) -> Result<HttpRequest, WebServerError> {
+    let headers = request.headers.iter().map(|f| (f.name, f.value));
+    let context = embedded_websocket::read_http_header(headers)?;
+    info!(
+        "id {} request is websocket: {}, path {}",
+        id,
+        context.is_some(),
+        request.path
+    );
+
+    match (context, request.path) {
+        (Some(websocket_context), Some("/chat")) => {
+            return Ok(HttpRequest::WebSocket(websocket_context));
+        }
+        (None, Some("/")) => {
+            return Ok(HttpRequest::Root);
+        }
+        (_, unknown_path) => {
+            warn!("id {} received unknown path: {:?}", id, unknown_path);
+            return Ok(HttpRequest::Invalid);
+        }
+    }
 }
 
 async fn wait_for_close(socket: &mut TcpSocket<'_>, id: u8, interval: u64) {
@@ -238,55 +273,18 @@ fn is_active(socket: &TcpSocket<'_>) -> bool {
     }
 }
 
-async fn visitor(_state: &'static SharedState, _id: &S) -> Result<(), WebServerError> {
-    // let headers = request.headers.iter().map(|f| (f.name, f.value));
-    // let context = embedded_websocket::read_http_header(headers)?;
-    // info!(
-    //     "id {} request is websocket: {}, path {}",
-    //     id,
-    //     context.is_some(),
-    //     request.path
-    // );
-
-    // match (context, request.path) {
-    //     (Some(websocket_context), Some("/chat")) => {
-    //         handle_websocket(state, socket, read_buf, read_cursor, websocket_context, id).await?;
-    //     }
-    //     (None, Some("/")) => {
-    //         format_write!(
-    //             socket,
-    //             HEADER_OK.as_bytes(),
-    //             b'%',
-    //             String::<5>::from(HTML.len() as u32).as_bytes()
-    //         );
-    //         socket.write_all(&HTML).await?;
-    //     }
-    //     (_, unknown_path) => {
-    //         warn!("id {} received unknown path: {:?}", id, unknown_path);
-    //         format_write!(
-    //             socket,
-    //             HEADER_404.as_bytes(),
-    //             b'%',
-    //             String::<5>::from(HTML404.len() as u32).as_bytes()
-    //         );
-    //         socket.write_all(&HTML404).await?;
-    //     }
-    // }
-    Ok(())
+enum HttpRequest {
+    WebSocket(WebSocketContext),
+    Root,
+    Invalid,
 }
 
-// inserting f as function here might not be necessary now, but might be useful
-// in the future when converting this functionality into a library
-// besides, it is a nice challenge to get more familiar with rust
-async fn read_header<Fut>(
-    state: &'static SharedState,
+async fn read_header<Res>(
     socket: &mut TcpSocket<'_>,
+    read_buf: &mut [u8],
     id: u8,
-    _f: impl FnOnce(&'static SharedState, &S) -> Fut,
-) -> Result<(), WebServerError>
-where
-    Fut: Future<Output = Result<(), WebServerError>>,
-{
+    on_complete: impl FnOnce(httparse::Request<'_, '_>) -> Result<Res, WebServerError>,
+) -> Result<(Res, usize), WebServerError> {
     info!(
         "id {} client connected at {}, local {}",
         id,
@@ -295,14 +293,15 @@ where
     );
 
     let mut read_cursor = 0;
-    let mut read_buf = [0; 4000];
+    // let mut read_buf = [0; 4000];
 
     while is_active(socket) {
         if socket.can_recv() {
             let mut headers = [httparse::EMPTY_HEADER; 32]; // it seems like 16 headers are not enough...
             let mut request = httparse::Request::new(&mut headers);
 
-            let received_size = socket.read(&mut read_buf[read_cursor..]).await?;
+            let received_size = 0;
+            // let received_size = socket.read(&mut read_buf[read_cursor..]).await?;
             info!(
                 "id {} received {} bytes, socket state {}",
                 id,
@@ -312,43 +311,38 @@ where
 
             match request.parse(&read_buf[..read_cursor + received_size])? {
                 httparse::Status::Complete(len) => {
-                    info!("id {} initial request completed, socket state {}", id, socket.state());
                     // if we read exactly the right amount of bytes for the HTTP header then read_cursor would be 0
                     read_cursor += received_size - len;
 
-                    let headers = request.headers.iter().map(|f| (f.name, f.value));
-                    let context = embedded_websocket::read_http_header(headers)?;
                     info!(
-                        "id {} request is websocket: {}, path {}",
+                        "id {} initial request completed, socket state {}, read cursor is at {}",
                         id,
-                        context.is_some(),
-                        request.path
+                        socket.state(),
+                        read_cursor
                     );
 
-                    match (context, request.path) {
-                        (Some(websocket_context), Some("/chat")) => {
-                            handle_websocket(state, socket, &mut read_buf, read_cursor, websocket_context, id).await?;
-                        }
-                        (None, Some("/")) => {
-                            format_write!(
-                                socket,
-                                HEADER_OK.as_bytes(),
-                                b'%',
-                                String::<5>::from(HTML.len() as u32).as_bytes()
-                            );
-                            socket.write_all(&HTML).await?;
-                        }
-                        (_, unknown_path) => {
-                            warn!("id {} received unknown path: {:?}", id, unknown_path);
-                            format_write!(
-                                socket,
-                                HEADER_404.as_bytes(),
-                                b'%',
-                                String::<5>::from(HTML404.len() as u32).as_bytes()
-                            );
-                            socket.write_all(&HTML404).await?;
-                        }
-                    }
+                    // let headers = request.headers.iter().map(|f| (f.name, f.value));
+                    // let context = embedded_websocket::read_http_header(headers)?;
+                    // info!(
+                    //     "id {} request is websocket: {}, path {}",
+                    //     id,
+                    //     context.is_some(),
+                    //     request.path
+                    // );
+
+                    // match (context, request.path) {
+                    //     (Some(websocket_context), Some("/chat")) => {
+                    //         return Ok((HttpRequest::WebSocket(websocket_context), read_cursor));
+                    //     }
+                    //     (None, Some("/")) => {
+                    //         return Ok((HttpRequest::Root, read_cursor));
+                    //     }
+                    //     (_, unknown_path) => {
+                    //         warn!("id {} received unknown path: {:?}", id, unknown_path);
+                    //         return Ok((HttpRequest::Invalid, read_cursor));
+                    //     }
+                    // }
+                    return Ok((on_complete(request)?, read_cursor));
                 }
                 // keep reading while the HTTP header is incomplete
                 httparse::Status::Partial => read_cursor += received_size,
@@ -361,6 +355,28 @@ where
         id, read_cursor
     );
     Err(WebServerError::TcpError(embassy_net::tcp::Error::ConnectionReset))
+}
+
+async fn send_page(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
+    format_write!(
+        socket,
+        HEADER_OK.as_bytes(),
+        b'%',
+        String::<5>::from(HTML.len() as u32).as_bytes()
+    );
+    socket.write_all(&HTML).await?;
+    Ok(())
+}
+
+async fn send_404(socket: &mut TcpSocket<'_>) -> Result<(), WebServerError> {
+    format_write!(
+        socket,
+        HEADER_404.as_bytes(),
+        b'%',
+        String::<5>::from(HTML404.len() as u32).as_bytes()
+    );
+    socket.write_all(&HTML404).await?;
+    Ok(())
 }
 
 async fn handle_websocket(
